@@ -19,6 +19,8 @@ struct ConnectionStateMachine {
     ssid: Option<String>,
     ip_address: Option<String>,
     error: Option<String>,
+    /// Number of the newest connect attempt; results of older ones are ignored.
+    attempt: u64,
 }
 
 impl ConnectionStateMachine {
@@ -28,15 +30,22 @@ impl ConnectionStateMachine {
             ssid: None,
             ip_address: None,
             error: None,
+            attempt: 0,
         }
     }
 
-    /// Start connection attempt (resets any prior state)
-    fn start_connect(&mut self, ssid: String) {
+    /// Start connection attempt (resets any prior state) and return its number
+    fn start_connect(&mut self, ssid: String) -> u64 {
         self.state = ConnectionState::Connecting;
         self.ssid = Some(ssid);
         self.ip_address = None;
         self.error = None;
+        self.attempt += 1;
+        self.attempt
+    }
+
+    fn is_current(&self, attempt: u64) -> bool {
+        self.attempt == attempt
     }
 
     /// Mark connection as successful
@@ -100,7 +109,8 @@ impl<B: WifiBackend> ConnectionService<B> {
             }
         }
 
-        self.state_machine
+        let attempt = self
+            .state_machine
             .write()
             .await
             .start_connect(ssid.to_string());
@@ -115,14 +125,19 @@ impl<B: WifiBackend> ConnectionService<B> {
         span.follows_from(Span::current());
         tokio::spawn(
             async move {
-                match backend.connect_and_wait(&ssid_owned, &psk_owned).await {
+                let result = backend
+                    .connect_and_wait(&ssid_owned, &psk_owned, attempt)
+                    .await;
+                let mut state_machine = state_machine.write().await;
+                if !state_machine.is_current(attempt) {
+                    return;
+                }
+                match result {
                     Ok(status) => {
                         let ip = status.ip_address.unwrap_or_else(|| "0.0.0.0".to_string());
-                        state_machine.write().await.complete_connect(ip);
+                        state_machine.complete_connect(ip);
                     }
-                    Err(e) => {
-                        state_machine.write().await.fail_connect(e.to_string());
-                    }
+                    Err(e) => state_machine.fail_connect(e.to_string()),
                 }
             }
             .instrument(span),
@@ -153,7 +168,7 @@ impl<B: WifiBackend> ConnectionService<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::MockWifiBackend;
+    use crate::{backend::MockWifiBackend, core::types::SavedNetwork};
 
     #[tokio::test]
     async fn test_connection_state_machine_transitions() {
@@ -248,6 +263,84 @@ mod tests {
         let status = service.status().await;
         assert_eq!(status.state, ConnectionState::Idle);
         assert_eq!(status.ssid, None);
+    }
+
+    fn saved(ssid: &str) -> SavedNetwork {
+        SavedNetwork {
+            ssid: ssid.to_string(),
+            flags: "".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_connect_keeps_saved_network() {
+        let backend = Arc::new(MockWifiBackend::new());
+        backend
+            .set_saved_networks(vec![saved("Home"), saved("Office")])
+            .await;
+        backend.set_connect_failure(true).await;
+        let service = ConnectionService::new(backend.clone());
+
+        service.connect("Home", &[1u8; 32]).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+
+        assert_eq!(service.state().await, ConnectionState::Failed);
+        assert_eq!(
+            backend.list_networks().await.unwrap(),
+            vec![saved("Home"), saved("Office")]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_successful_connect_replaces_saved_network() {
+        let backend = Arc::new(MockWifiBackend::new());
+        backend
+            .set_saved_networks(vec![saved("Home"), saved("Home"), saved("Office")])
+            .await;
+        let service = ConnectionService::new(backend.clone());
+
+        service.connect("Home", &[1u8; 32]).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+        assert_eq!(service.state().await, ConnectionState::Connected);
+        let ssids: Vec<String> = backend
+            .list_networks()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.ssid)
+            .collect();
+        assert_eq!(ssids, ["Office", "Home"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_older_attempt_does_not_overwrite_state() {
+        let backend = Arc::new(MockWifiBackend::new());
+        backend.set_connect_failure(true).await;
+        backend
+            .set_connect_delay(std::time::Duration::from_secs(1))
+            .await;
+        let service = ConnectionService::new(backend.clone());
+        let psk = [0u8; 32];
+
+        service.connect("TestNet", &psk).await.unwrap();
+        // let the first attempt read the failure setting
+        tokio::task::yield_now().await;
+
+        backend.set_connect_failure(false).await;
+        backend
+            .set_connect_delay(std::time::Duration::from_secs(5))
+            .await;
+        service.connect("OtherNet", &psk).await.unwrap();
+
+        // the first attempt would have failed by now
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let status = service.status().await;
+        assert_eq!(status.state, ConnectionState::Connecting);
+        assert_eq!(status.ssid, Some("OtherNet".to_string()));
+
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert_eq!(service.state().await, ConnectionState::Connected);
     }
 
     #[tokio::test]
