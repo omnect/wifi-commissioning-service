@@ -61,10 +61,18 @@ impl ConnectAttempt {
         }
     }
 
+    /// `SAVE_CONFIG` writes the in-memory `disabled` flags, so the networks
+    /// that `SELECT_NETWORK` disabled are enabled again before it.
     fn commit_commands(&self) -> Vec<String> {
         self.old_ids
             .iter()
             .map(|id| format!("REMOVE_NETWORK {id}"))
+            .chain(
+                self.enabled_ids
+                    .iter()
+                    .filter(|id| !self.old_ids.contains(id))
+                    .map(|id| format!("ENABLE_NETWORK {id}")),
+            )
             .chain(std::iter::once("SAVE_CONFIG".to_string()))
             .collect()
     }
@@ -854,14 +862,22 @@ mod tests {
         let attempt = ConnectAttempt::new(&saved_list(), "Home", 4);
         assert_eq!(
             attempt.commit_commands(),
-            ["REMOVE_NETWORK 0", "REMOVE_NETWORK 3", "SAVE_CONFIG"]
+            [
+                "REMOVE_NETWORK 0",
+                "REMOVE_NETWORK 3",
+                "ENABLE_NETWORK 1",
+                "SAVE_CONFIG"
+            ]
         );
     }
 
     #[test]
-    fn test_connect_attempt_commit_new_ssid_only_saves() {
+    fn test_connect_attempt_commit_new_ssid_enables_other_networks() {
         let attempt = ConnectAttempt::new(&saved_list(), "NewNet", 4);
-        assert_eq!(attempt.commit_commands(), ["SAVE_CONFIG"]);
+        assert_eq!(
+            attempt.commit_commands(),
+            ["ENABLE_NETWORK 0", "ENABLE_NETWORK 1", "SAVE_CONFIG"]
+        );
     }
 
     #[test]

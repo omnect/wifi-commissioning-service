@@ -15,9 +15,10 @@ management over BLE GATT (for mobile apps) and a REST API on a Unix socket
   an implementation in `src/backend/mock_backend.rs`.
 - On connect, the new credentials go to the volatile wpa_supplicant config
   next to any saved entry for the same SSID. Only after the
-  `CTRL-EVENT-CONNECTED` event are the old entries removed and the config
-  saved. A failed connect removes the new entry and enables the networks
-  again that `SELECT_NETWORK` disabled; nothing is saved. Only "forget"
+  `CTRL-EVENT-CONNECTED` event are the old entries removed, the networks
+  that `SELECT_NETWORK` disabled enabled again and the config saved. A
+  failed connect removes the new entry and enables these networks again;
+  nothing is saved. Only "forget"
   (`remove_network`) saves a removal at once. Connect attempts run one at a
   time: a new connect stops the running one, which rolls back first. Never
   abort the task of an attempt, as that skips the rollback.
