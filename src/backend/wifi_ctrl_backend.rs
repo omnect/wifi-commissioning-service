@@ -42,10 +42,18 @@ struct ConnectAttempt {
     old_ids: Vec<u32>,
     /// Networks enabled before `SELECT_NETWORK` disabled all others.
     enabled_ids: Vec<u32>,
+    /// Higher than the priority of every saved network, so that
+    /// wpa_supplicant stays on the new network while it is in range.
+    priority: i32,
 }
 
 impl ConnectAttempt {
-    fn new(saved: &[(u32, SavedNetwork)], ssid: &str, new_id: usize) -> Self {
+    fn new(
+        saved: &[(u32, SavedNetwork)],
+        ssid: &str,
+        new_id: usize,
+        max_saved_priority: i32,
+    ) -> Self {
         Self {
             new_id,
             old_ids: saved
@@ -58,23 +66,28 @@ impl ConnectAttempt {
                 .filter(|(_, n)| !n.flags.contains("[DISABLED]"))
                 .map(|(id, _)| *id)
                 .collect(),
+            priority: max_saved_priority.saturating_add(1),
         }
     }
 
     /// `SAVE_CONFIG` writes the in-memory `disabled` flags, so the networks
-    /// that `SELECT_NETWORK` disabled are enabled again before it.
+    /// that `SELECT_NETWORK` disabled are enabled again before it. The new
+    /// network gets its priority first: otherwise a scan could make
+    /// wpa_supplicant move to one of the enabled networks.
     fn commit_commands(&self) -> Vec<String> {
-        self.old_ids
-            .iter()
-            .map(|id| format!("REMOVE_NETWORK {id}"))
-            .chain(
-                self.enabled_ids
-                    .iter()
-                    .filter(|id| !self.old_ids.contains(id))
-                    .map(|id| format!("ENABLE_NETWORK {id}")),
-            )
-            .chain(std::iter::once("SAVE_CONFIG".to_string()))
-            .collect()
+        std::iter::once(format!(
+            "SET_NETWORK {} priority {}",
+            self.new_id, self.priority
+        ))
+        .chain(self.old_ids.iter().map(|id| format!("REMOVE_NETWORK {id}")))
+        .chain(
+            self.enabled_ids
+                .iter()
+                .filter(|id| !self.old_ids.contains(id))
+                .map(|id| format!("ENABLE_NETWORK {id}")),
+        )
+        .chain(std::iter::once("SAVE_CONFIG".to_string()))
+        .collect()
     }
 
     fn rollback_commands(&self) -> Vec<String> {
@@ -260,6 +273,28 @@ impl WifiCtrlBackend {
         Ok(Self::parse_list_networks(&output))
     }
 
+    /// Highest `priority` of the saved networks, at least 0. A network whose
+    /// priority cannot be read, e.g. because it was removed in the meantime,
+    /// is skipped.
+    async fn max_priority(&self, saved: &[(u32, SavedNetwork)]) -> i32 {
+        let mut max = 0;
+        for (id, _) in saved {
+            let cmd = format!("GET_NETWORK {id} priority");
+            match self.client.send_custom(cmd.clone()).await {
+                Ok(reply) => match Self::parse_priority(&reply) {
+                    Some(priority) => max = max.max(priority),
+                    None => warn!("{cmd} failed: {reply}"),
+                },
+                Err(e) => warn!("{cmd} failed: {e}"),
+            }
+        }
+        max
+    }
+
+    fn parse_priority(reply: &str) -> Option<i32> {
+        reply.trim().parse().ok()
+    }
+
     /// Sends a command that wpa_supplicant answers with `OK` or `FAIL`.
     async fn send_expect_ok(&self, cmd: String) -> WifiResult<()> {
         let reply = self
@@ -287,12 +322,13 @@ impl WifiCtrlBackend {
     /// Adds and selects a new entry for `ssid`, without saving.
     async fn start_attempt(&self, ssid: &str, psk: &[u8; 32]) -> WifiResult<ConnectAttempt> {
         let saved = self.list_saved().await?;
+        let max_priority = self.max_priority(&saved).await;
 
         let network_id =
             self.client.add_network().await.map_err(|e| {
                 WifiError::WpaSupplicantError(format!("Failed to add network: {}", e))
             })?;
-        let attempt = ConnectAttempt::new(&saved, ssid, network_id);
+        let attempt = ConnectAttempt::new(&saved, ssid, network_id, max_priority);
 
         if let Err(e) = self.configure_and_select(network_id, ssid, psk).await {
             self.send_all_best_effort(&attempt.rollback_commands())
@@ -846,23 +882,25 @@ mod tests {
 
     #[test]
     fn test_connect_attempt_from_saved_networks() {
-        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4);
+        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4, 2);
         assert_eq!(
             attempt,
             ConnectAttempt {
                 new_id: 4,
                 old_ids: vec![0, 3],
                 enabled_ids: vec![0, 1],
+                priority: 3,
             }
         );
     }
 
     #[test]
-    fn test_connect_attempt_commit_saves_after_removing_old_entries() {
-        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4);
+    fn test_connect_attempt_commit_replaces_old_entries_and_enables_others() {
+        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4, 2);
         assert_eq!(
             attempt.commit_commands(),
             [
+                "SET_NETWORK 4 priority 3",
                 "REMOVE_NETWORK 0",
                 "REMOVE_NETWORK 3",
                 "ENABLE_NETWORK 1",
@@ -873,22 +911,40 @@ mod tests {
 
     #[test]
     fn test_connect_attempt_commit_new_ssid_enables_other_networks() {
-        let attempt = ConnectAttempt::new(&saved_list(), "NewNet", 4);
+        let attempt = ConnectAttempt::new(&saved_list(), "NewNet", 4, 2);
         assert_eq!(
             attempt.commit_commands(),
-            ["ENABLE_NETWORK 0", "ENABLE_NETWORK 1", "SAVE_CONFIG"]
+            [
+                "SET_NETWORK 4 priority 3",
+                "ENABLE_NETWORK 0",
+                "ENABLE_NETWORK 1",
+                "SAVE_CONFIG"
+            ]
         );
     }
 
     #[test]
+    fn test_connect_attempt_priority_saturates() {
+        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4, i32::MAX);
+        assert_eq!(attempt.priority, i32::MAX);
+    }
+
+    #[test]
     fn test_connect_attempt_rollback_restores_without_saving() {
-        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4);
+        let attempt = ConnectAttempt::new(&saved_list(), "Home", 4, 2);
         let commands = attempt.rollback_commands();
         assert_eq!(
             commands,
             ["REMOVE_NETWORK 4", "ENABLE_NETWORK 0", "ENABLE_NETWORK 1"]
         );
         assert!(!commands.iter().any(|c| c == "SAVE_CONFIG"));
+    }
+
+    #[test]
+    fn test_parse_priority() {
+        assert_eq!(WifiCtrlBackend::parse_priority("5\n"), Some(5));
+        assert_eq!(WifiCtrlBackend::parse_priority("-3"), Some(-3));
+        assert_eq!(WifiCtrlBackend::parse_priority("FAIL"), None);
     }
 
     #[test]

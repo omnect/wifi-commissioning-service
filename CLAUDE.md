@@ -14,14 +14,15 @@ management over BLE GATT (for mobile apps) and a REST API on a Unix socket
   `wifi-ctrl` or system interfaces directly. A new trait method also needs
   an implementation in `src/backend/mock_backend.rs`.
 - On connect, the new credentials go to the volatile wpa_supplicant config
-  next to any saved entry for the same SSID. Only after the
-  `CTRL-EVENT-CONNECTED` event are the old entries removed, the networks
-  that `SELECT_NETWORK` disabled enabled again and the config saved. A
-  failed connect removes the new entry and enables these networks again;
-  nothing is saved. Only "forget"
-  (`remove_network`) saves a removal at once. Connect attempts run one at a
-  time: a new connect stops the running one, which rolls back first. Never
-  abort the task of an attempt, as that skips the rollback.
+  next to any saved entry for the same SSID. After the
+  `CTRL-EVENT-CONNECTED` event, the new network gets a priority above all
+  saved ones, the old entries are removed and the networks that
+  `SELECT_NETWORK` disabled are enabled again. Then the config is saved.
+  A failed connect removes the new entry and enables these networks
+  again; nothing is saved. Only "forget" (`remove_network`) saves a
+  removal at once. Connect attempts run one at a time: a new connect stops
+  the running one, which rolls back first. Never abort the task of an
+  attempt, as that skips the rollback.
 - BLE scan results and saved-network lists are read in 100-byte chunks
   (`SCAN_RESULT_CHUNK_SIZE` in `src/transport/ble/uuids.rs`). A change to
   their serialization must keep that limit.
