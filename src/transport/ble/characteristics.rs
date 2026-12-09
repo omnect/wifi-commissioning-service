@@ -17,17 +17,30 @@ use crate::{
     transport::ble::{session::BleSession, uuids::SCAN_RESULT_CHUNK_SIZE},
 };
 
+/// Splits `json` into chunks of at most `SCAN_RESULT_CHUNK_SIZE` bytes that
+/// end on a character boundary, so that a client can decode each chunk alone.
+fn json_chunks(json: &str) -> Vec<Vec<u8>> {
+    let mut chunks = Vec::new();
+    let mut rest = json;
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at(rest.floor_char_boundary(SCAN_RESULT_CHUNK_SIZE));
+        chunks.push(chunk.as_bytes().to_vec());
+        rest = tail;
+    }
+    chunks
+}
+
 /// Characteristic handler for BLE operations
 pub struct CharacteristicHandler<B: WifiBackend> {
     service: Arc<WifiCommissioningService<B>>,
     session: Arc<RwLock<BleSession>>,
-    /// Scan result JSON split into SCAN_RESULT_CHUNK_SIZE-byte chunks
+    /// Scan result JSON split by `json_chunks`
     scan_result_chunks: Arc<RwLock<Vec<Vec<u8>>>>,
     /// Currently selected chunk index (set by scan select write)
     selected_chunk_index: Arc<RwLock<u8>>,
     scan_state_tx: watch::Sender<u8>,
     connect_state_tx: watch::Sender<u8>,
-    /// Saved-network list JSON split into SCAN_RESULT_CHUNK_SIZE-byte chunks
+    /// Saved-network list JSON split by `json_chunks`
     net_list_chunks: Arc<RwLock<Vec<Vec<u8>>>>,
     /// Currently selected chunk index for the saved-network list
     net_list_selected_idx: Arc<RwLock<u8>>,
@@ -155,14 +168,10 @@ impl<B: WifiBackend> CharacteristicHandler<B> {
                                                 return;
                                             }
                                         };
-                                        let bytes = json.into_bytes();
-                                        let built: Vec<Vec<u8>> = bytes
-                                            .chunks(SCAN_RESULT_CHUNK_SIZE)
-                                            .map(|c| c.to_vec())
-                                            .collect();
+                                        let built = json_chunks(&json);
                                         debug!(
                                             "Scan results: {} bytes, {} chunks",
-                                            bytes.len(),
+                                            json.len(),
                                             built.len()
                                         );
                                         *chunks.write().await = built;
@@ -423,14 +432,10 @@ impl<B: WifiBackend> CharacteristicHandler<B> {
                                     return;
                                 }
                             };
-                            let bytes = json.into_bytes();
-                            let built: Vec<Vec<u8>> = bytes
-                                .chunks(SCAN_RESULT_CHUNK_SIZE)
-                                .map(|c| c.to_vec())
-                                .collect();
+                            let built = json_chunks(&json);
                             debug!(
                                 "Saved networks: {} bytes, {} chunks",
-                                bytes.len(),
+                                json.len(),
                                 built.len()
                             );
                             *chunks.write().await = built;
@@ -539,6 +544,24 @@ impl<B: WifiBackend> CharacteristicHandler<B> {
 mod tests {
     use super::*;
     use crate::backend::MockWifiBackend;
+
+    #[test]
+    fn test_json_chunks_splits_at_chunk_size() {
+        let json = "a".repeat(250);
+        let chunks = json_chunks(&json);
+        let sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [100, 100, 50]);
+        assert_eq!(chunks.concat(), json.as_bytes());
+    }
+
+    #[test]
+    fn test_json_chunks_keep_characters_whole() {
+        let json = format!("{}éb", "a".repeat(99));
+        let chunks = json_chunks(&json);
+        assert_eq!(chunks[0].len(), 99);
+        assert!(chunks.iter().all(|c| std::str::from_utf8(c).is_ok()));
+        assert_eq!(chunks.concat(), json.as_bytes());
+    }
 
     async fn create_test_handler() -> CharacteristicHandler<MockWifiBackend> {
         let (handler, _) = create_test_handler_with_backend().await;
