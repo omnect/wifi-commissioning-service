@@ -42,7 +42,7 @@ The client communicates with three BLE GATT services. Service UUIDs use the `d69
 - **Scan Result** (`faa2`): Read — returns the selected JSON chunk of up to 100 bytes, which ends on a UTF-8 character boundary
 
 ### Connect Service (`d69a37ee-1d8a-4329-bd24-25db4af3c864`)
-- **Connect SSID** (`faa4`): Read/write SSID as UTF-8 string (accumulated over multiple writes)
+- **Connect SSID** (`faa4`): Read/write SSID as UTF-8 string; each write replaces the SSID
 - **Connect PSK** (`faa5`): Write-only 32-byte raw PSK derived via PBKDF2
 - **Connect State** (`faa3`): Read/write/notify — write `1` to connect, write `0` to disconnect; notifies on state change (0=idle, 1=connecting, 2=connected, 3=error)
 

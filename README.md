@@ -174,7 +174,7 @@ The BLE interface exposes four GATT services. Service UUIDs are from the `d69a37
    - **Scan Result** (`faa2`): Read — returns the selected JSON chunk of up to 100 bytes, which ends on a UTF-8 character boundary
 
 3. **Connect Service** (`d69a37ee-1d8a-4329-bd24-25db4af3c864`)
-   - **Connect SSID** (`faa4`): Read/write — write SSID as UTF-8 (accumulated across writes)
+   - **Connect SSID** (`faa4`): Read/write — write SSID as UTF-8; each write replaces the SSID
    - **Connect PSK** (`faa5`): Write-only 32-byte raw PSK
    - **Connect State** (`faa3`): Read/write/notify — write `1` to connect, write `0` to disconnect; notifies on state change
 
