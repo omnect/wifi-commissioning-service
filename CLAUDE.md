@@ -23,7 +23,8 @@ management over BLE GATT (for mobile apps) and a REST API on a Unix socket
   removal at once. Connect attempts run one at a time: a new connect stops
   the running one, which rolls back first. Never abort the task of an
   attempt, as that skips the rollback.
-- BLE scan results and saved-network lists are read in 100-byte chunks
+- BLE scan results and saved-network lists are read in chunks of up to
+  100 bytes that end on a UTF-8 character boundary
   (`SCAN_RESULT_CHUNK_SIZE` in `src/transport/ble/uuids.rs`). A change to
   their serialization must keep that limit.
 - The socket path is `/run/wifi-commissioning-service/<interface>/api.sock`

@@ -31,6 +31,16 @@ pub struct WifiCtrlBackend {
     attempt_lock: Mutex<()>,
 }
 
+/// One entry of `LIST_NETWORKS`.
+#[derive(Debug, PartialEq)]
+struct SavedEntry {
+    id: u32,
+    /// The SSID as wpa_supplicant stores it. Two SSIDs can have the same
+    /// API text, e.g. one that is not valid UTF-8 and one with a backslash.
+    ssid_bytes: Vec<u8>,
+    network: SavedNetwork,
+}
+
 /// In-memory changes of one connect attempt, kept until it succeeds or fails.
 ///
 /// Nothing is saved to disk during the attempt, so the config file keeps the
@@ -48,23 +58,18 @@ struct ConnectAttempt {
 }
 
 impl ConnectAttempt {
-    fn new(
-        saved: &[(u32, SavedNetwork)],
-        ssid: &str,
-        new_id: usize,
-        max_saved_priority: i32,
-    ) -> Self {
+    fn new(saved: &[SavedEntry], ssid: &str, new_id: usize, max_saved_priority: i32) -> Self {
         Self {
             new_id,
             old_ids: saved
                 .iter()
-                .filter(|(_, n)| n.ssid == ssid)
-                .map(|(id, _)| *id)
+                .filter(|e| e.ssid_bytes == ssid.as_bytes())
+                .map(|e| e.id)
                 .collect(),
             enabled_ids: saved
                 .iter()
-                .filter(|(_, n)| !n.flags.contains("[DISABLED]"))
-                .map(|(id, _)| *id)
+                .filter(|e| !e.network.flags.contains("[DISABLED]"))
+                .map(|e| e.id)
                 .collect(),
             priority: max_saved_priority.saturating_add(1),
         }
@@ -188,32 +193,36 @@ impl WifiCtrlBackend {
         }
     }
 
-    /// Parse `LIST_NETWORKS` wpa_supplicant output into (network_id, SavedNetwork) pairs.
+    /// Parse `LIST_NETWORKS` wpa_supplicant output into entries.
     ///
     /// Output format (tab-separated, header on first line):
     ///   network id / ssid / bssid / flags
     ///   0\tMySSID\tany\t[CURRENT]
-    fn parse_list_networks(output: &str) -> Vec<(u32, SavedNetwork)> {
+    fn parse_list_networks(output: &str) -> Vec<SavedEntry> {
         output
             .lines()
             .skip(1) // skip header
             .filter_map(|line| {
                 let mut parts = line.splitn(4, '\t');
                 let id: u32 = parts.next()?.trim().parse().ok()?;
-                let ssid = parts.next()?.to_string();
+                let escaped = parts.next()?;
                 let _bssid = parts.next(); // ignored
                 let flags = parts.next().unwrap_or("").trim().to_string();
-                Some((id, SavedNetwork { ssid, flags }))
+                let ssid_bytes = Self::decode_wpa_ssid(escaped);
+                let ssid = Self::api_ssid(escaped, &ssid_bytes);
+                Some(SavedEntry {
+                    id,
+                    ssid_bytes,
+                    network: SavedNetwork { ssid, flags },
+                })
             })
             .collect()
     }
 
     /// Decode wpa_supplicant's SSID text encoding to raw bytes.
     ///
-    /// wpa_supplicant represents non-printable bytes as `\xNN` hex sequences in
-    /// its scan output. A hidden network whose SSID is all null bytes therefore
-    /// arrives as the literal string `"\x00\x00..."` — none of whose bytes are
-    /// actually zero. We must decode first before testing for a hidden SSID.
+    /// `SCAN_RESULTS`, `LIST_NETWORKS` and `STATUS` print `\\`, `\"`, `\e`,
+    /// `\n`, `\r` and `\t`, and every other byte outside 0x20..=0x7e as `\xNN`.
     fn decode_wpa_ssid(name: &str) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(name.len());
         let mut chars = name.chars().peekable();
@@ -228,6 +237,11 @@ impl WifiCtrlBackend {
                         }
                     }
                     Some('\\') => bytes.push(b'\\'),
+                    Some('"') => bytes.push(b'"'),
+                    Some('e') => bytes.push(0x1b),
+                    Some('n') => bytes.push(b'\n'),
+                    Some('r') => bytes.push(b'\r'),
+                    Some('t') => bytes.push(b'\t'),
                     Some(other) => {
                         bytes.push(b'\\');
                         bytes.extend_from_slice(other.to_string().as_bytes());
@@ -239,6 +253,17 @@ impl WifiCtrlBackend {
             }
         }
         bytes
+    }
+
+    /// The SSID as the API shows it: decoded, or as wpa_supplicant printed it
+    /// if the decoded bytes are not valid UTF-8 and so cannot be a JSON string,
+    /// or contain control characters, which any AP in range could send to a
+    /// client that prints the SSID.
+    fn api_ssid(escaped: &str, decoded: &[u8]) -> String {
+        match std::str::from_utf8(decoded) {
+            Ok(text) if !text.chars().any(char::is_control) => text.to_string(),
+            _ => escaped.to_string(),
+        }
     }
 
     /// Convert raw wpa_supplicant scan results into `WifiNetwork` entries,
@@ -255,7 +280,7 @@ impl WifiCtrlBackend {
                 continue;
             }
             networks.push(WifiNetwork {
-                ssid: res.name.clone(),
+                ssid: Self::api_ssid(&res.name, &decoded),
                 mac: res.mac.clone(),
                 ch: Self::frequency_to_channel(&res.frequency),
                 rssi: res.signal as i16,
@@ -264,7 +289,7 @@ impl WifiCtrlBackend {
         networks
     }
 
-    async fn list_saved(&self) -> WifiResult<Vec<(u32, SavedNetwork)>> {
+    async fn list_saved(&self) -> WifiResult<Vec<SavedEntry>> {
         let output = self
             .client
             .send_custom("LIST_NETWORKS".to_string())
@@ -276,9 +301,9 @@ impl WifiCtrlBackend {
     /// Highest `priority` of the saved networks, at least 0. A network whose
     /// priority cannot be read, e.g. because it was removed in the meantime,
     /// is skipped.
-    async fn max_priority(&self, saved: &[(u32, SavedNetwork)]) -> i32 {
+    async fn max_priority(&self, saved: &[SavedEntry]) -> i32 {
         let mut max = 0;
-        for (id, _) in saved {
+        for SavedEntry { id, .. } in saved {
             let cmd = format!("GET_NETWORK {id} priority");
             match self.client.send_custom(cmd.clone()).await {
                 Ok(reply) => match Self::parse_priority(&reply) {
@@ -346,11 +371,9 @@ impl WifiCtrlBackend {
         ssid: &str,
         psk: &[u8; 32],
     ) -> WifiResult<()> {
-        // Set SSID (wifi-ctrl handles quoting internally via conf_escape)
-        self.client
-            .set_network_ssid(network_id, ssid.to_string())
-            .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("Failed to set SSID: {}", e)))?;
+        // Hex, so that every byte of the SSID reaches wpa_supplicant unchanged
+        self.send_expect_ok(Self::set_ssid_command(network_id, ssid))
+            .await?;
 
         // Set raw PSK (unquoted hex — wifi-ctrl's set_network_psk quotes the
         // value, making wpa_supplicant treat it as a passphrase and re-derive)
@@ -366,6 +389,19 @@ impl WifiCtrlBackend {
         })?;
 
         Ok(())
+    }
+
+    /// Ids of all saved entries that the API shows with this SSID text.
+    fn ids_with_api_ssid(saved: &[SavedEntry], ssid: &str) -> Vec<u32> {
+        saved
+            .iter()
+            .filter(|e| e.network.ssid == ssid)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    fn set_ssid_command(network_id: usize, ssid: &str) -> String {
+        format!("SET_NETWORK {network_id} ssid {}", hex::encode(ssid))
     }
 
     /// Id of the network in `STATUS` output, if the connection is complete.
@@ -572,7 +608,7 @@ impl WifiBackend for WifiCtrlBackend {
             .list_saved()
             .await?
             .into_iter()
-            .map(|(_, n)| n)
+            .map(|e| e.network)
             .collect();
         debug!("Listed {} saved networks", networks.len());
         Ok(networks)
@@ -580,13 +616,7 @@ impl WifiBackend for WifiCtrlBackend {
 
     #[instrument(skip_all, fields(interface = %self.interface, ssid))]
     async fn remove_network(&self, ssid: &str) -> WifiResult<()> {
-        let ids: Vec<u32> = self
-            .list_saved()
-            .await?
-            .into_iter()
-            .filter(|(_, n)| n.ssid == ssid)
-            .map(|(id, _)| id)
-            .collect();
+        let ids = Self::ids_with_api_ssid(&self.list_saved().await?, ssid);
 
         if ids.is_empty() {
             debug!(
@@ -697,9 +727,9 @@ mod tests {
         let output = "network id / ssid / bssid / flags\n0\tMyNetwork\tany\t[CURRENT]";
         let result = WifiCtrlBackend::parse_list_networks(output);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, 0);
-        assert_eq!(result[0].1.ssid, "MyNetwork");
-        assert_eq!(result[0].1.flags, "[CURRENT]");
+        assert_eq!(result[0].id, 0);
+        assert_eq!(result[0].network.ssid, "MyNetwork");
+        assert_eq!(result[0].network.flags, "[CURRENT]");
     }
 
     #[test]
@@ -707,35 +737,33 @@ mod tests {
         let output = "network id / ssid / bssid / flags\n0\tHome\tany\t[CURRENT]\n1\tOffice\tany\t\n2\tGuest\tany\t[DISABLED]";
         let result = WifiCtrlBackend::parse_list_networks(output);
         assert_eq!(result.len(), 3);
+        let networks: Vec<(u32, SavedNetwork)> =
+            result.into_iter().map(|e| (e.id, e.network)).collect();
         assert_eq!(
-            result[0],
-            (
-                0,
-                SavedNetwork {
-                    ssid: "Home".into(),
-                    flags: "[CURRENT]".into()
-                }
-            )
-        );
-        assert_eq!(
-            result[1],
-            (
-                1,
-                SavedNetwork {
-                    ssid: "Office".into(),
-                    flags: "".into()
-                }
-            )
-        );
-        assert_eq!(
-            result[2],
-            (
-                2,
-                SavedNetwork {
-                    ssid: "Guest".into(),
-                    flags: "[DISABLED]".into()
-                }
-            )
+            networks,
+            [
+                (
+                    0,
+                    SavedNetwork {
+                        ssid: "Home".into(),
+                        flags: "[CURRENT]".into()
+                    }
+                ),
+                (
+                    1,
+                    SavedNetwork {
+                        ssid: "Office".into(),
+                        flags: "".into()
+                    }
+                ),
+                (
+                    2,
+                    SavedNetwork {
+                        ssid: "Guest".into(),
+                        flags: "[DISABLED]".into()
+                    }
+                ),
+            ]
         );
     }
 
@@ -803,6 +831,18 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_scan_results_decodes_ssid() {
+        let results = vec![make_scan_result(
+            "Caf\\xc3\\xa9",
+            "aa:bb:cc:dd:ee:ff",
+            "2437",
+            -70,
+        )];
+        let networks = WifiCtrlBackend::parse_scan_results(&results);
+        assert_eq!(networks[0].ssid, "Café");
+    }
+
+    #[test]
     fn test_parse_scan_results_mixed_hidden_and_visible() {
         let hidden = "\\x00".repeat(21);
         let results = vec![
@@ -845,6 +885,69 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_wpa_ssid_escaped_characters() {
+        let decoded = WifiCtrlBackend::decode_wpa_ssid("a\\\"b\\e\\n\\r\\t");
+        assert_eq!(decoded, b"a\"b\x1b\n\r\t");
+    }
+
+    fn api_ssid(escaped: &str) -> String {
+        WifiCtrlBackend::api_ssid(escaped, &WifiCtrlBackend::decode_wpa_ssid(escaped))
+    }
+
+    #[test]
+    fn test_api_ssid_decodes_utf8() {
+        assert_eq!(api_ssid("Caf\\xc3\\xa9"), "Café");
+        assert_eq!(api_ssid("back\\\\slash"), "back\\slash");
+    }
+
+    #[test]
+    fn test_api_ssid_keeps_invalid_utf8_escaped() {
+        assert_eq!(api_ssid("ab\\xff"), "ab\\xff");
+    }
+
+    #[test]
+    fn test_api_ssid_keeps_control_characters_escaped() {
+        for escaped in [
+            "Evil\\tNet\\e[2J",
+            "a\\nb",
+            "a\\x00b",
+            "a\\x7fb",
+            "a\\xc2\\x85b",
+        ] {
+            assert_eq!(api_ssid(escaped), escaped);
+        }
+    }
+
+    #[test]
+    fn test_ids_with_api_ssid_matches_decoded_text() {
+        let saved = WifiCtrlBackend::parse_list_networks(
+            "network id / ssid / bssid / flags\n0\tCaf\\xc3\\xa9\tany\t\n1\tOffice\tany\t",
+        );
+        assert_eq!(WifiCtrlBackend::ids_with_api_ssid(&saved, "Café"), [0]);
+        assert!(WifiCtrlBackend::ids_with_api_ssid(&saved, "Caf\\xc3\\xa9").is_empty());
+    }
+
+    #[test]
+    fn test_ids_with_api_ssid_matches_all_entries_with_same_text() {
+        // Latin-1 "Büro" and an SSID that contains the text \xfc
+        let saved = WifiCtrlBackend::parse_list_networks(
+            "network id / ssid / bssid / flags\n0\tB\\xfcro\tany\t\n1\tB\\\\xfcro\tany\t[CURRENT]",
+        );
+        assert_eq!(
+            WifiCtrlBackend::ids_with_api_ssid(&saved, "B\\xfcro"),
+            [0, 1]
+        );
+    }
+
+    #[test]
+    fn test_set_ssid_command_is_hex() {
+        assert_eq!(
+            WifiCtrlBackend::set_ssid_command(3, "Café"),
+            "SET_NETWORK 3 ssid 436166c3a9"
+        );
+    }
+
+    #[test]
     fn test_hidden_ssid_null_encoded_is_filtered() {
         // Ensure the all-\x00 SSID observed in the wild is rejected
         let name = "\\x00".repeat(21);
@@ -858,7 +961,7 @@ mod tests {
         let output = "network id / ssid / bssid / flags\n0\tMyNet\tany";
         let result = WifiCtrlBackend::parse_list_networks(output);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].1.flags, "");
+        assert_eq!(result[0].network.flags, "");
     }
 
     #[test]
@@ -868,13 +971,41 @@ mod tests {
         let output = "network id / ssid / bssid / flags\n0\tH5N1\tany\t\n1\tH5N1\tany\t\n2\tH5N1\tany\t[CURRENT]";
         let result = WifiCtrlBackend::parse_list_networks(output);
         assert_eq!(result.len(), 3);
-        assert!(result.iter().all(|(_, n)| n.ssid == "H5N1"));
+        assert!(result.iter().all(|e| e.network.ssid == "H5N1"));
         // IDs must be preserved so each REMOVE_NETWORK call targets the right entry
-        let ids: Vec<u32> = result.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<u32> = result.iter().map(|e| e.id).collect();
         assert_eq!(ids, [0, 1, 2]);
     }
 
-    fn saved_list() -> Vec<(u32, SavedNetwork)> {
+    #[test]
+    fn test_parse_list_networks_decodes_ssid() {
+        let output = "network id / ssid / bssid / flags\n0\tCaf\\xc3\\xa9\tany\t[CURRENT]";
+        let result = WifiCtrlBackend::parse_list_networks(output);
+        assert_eq!(result[0].network.ssid, "Café");
+        assert_eq!(result[0].ssid_bytes, "Café".as_bytes());
+    }
+
+    #[test]
+    fn test_connect_attempt_replaces_entry_with_escaped_ssid() {
+        let saved = WifiCtrlBackend::parse_list_networks(
+            "network id / ssid / bssid / flags\n0\tCaf\\xc3\\xa9\tany\t[CURRENT]\n1\tOffice\tany\t",
+        );
+        let attempt = ConnectAttempt::new(&saved, "Café", 2, 0);
+        assert_eq!(attempt.old_ids, [0]);
+    }
+
+    #[test]
+    fn test_connect_attempt_matches_ssid_bytes() {
+        // Latin-1 "Büro" and an SSID that contains the text \xfc
+        let saved = WifiCtrlBackend::parse_list_networks(
+            "network id / ssid / bssid / flags\n0\tB\\xfcro\tany\t\n1\tB\\\\xfcro\tany\t[CURRENT]",
+        );
+        assert_eq!(saved[0].network.ssid, saved[1].network.ssid);
+        let attempt = ConnectAttempt::new(&saved, "B\\xfcro", 2, 0);
+        assert_eq!(attempt.old_ids, [1]);
+    }
+
+    fn saved_list() -> Vec<SavedEntry> {
         WifiCtrlBackend::parse_list_networks(
             "network id / ssid / bssid / flags\n0\tHome\tany\t[CURRENT]\n1\tOffice\tany\t\n2\tGuest\tany\t[DISABLED]\n3\tHome\tany\t[DISABLED]",
         )

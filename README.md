@@ -155,6 +155,10 @@ The service handles shutdown signals gracefully:
 - **SIGTERM**: systemd/service manager shutdown
 - All transports and background tasks are properly cleaned up on shutdown
 
+## SSIDs
+
+Both transports take and return the SSID as UTF-8 text, e.g. `Café`. A client derives the PSK from the bytes of this text. An SSID whose bytes are not valid UTF-8 or contain control characters is returned as wpa_supplicant prints it, with `\xNN`, `\t` or `\e` escapes. Forget accepts this text; connect cannot reach such a network. Forget removes every saved entry that shows the given text.
+
 ## BLE GATT Protocol
 
 ### Services
@@ -167,17 +171,17 @@ The BLE interface exposes four GATT services. Service UUIDs are from the `d69a37
 2. **Scan Service** (`d69a37ee-1d8a-4329-bd24-25db4af3c863`)
    - **Scan Status** (`faa0`): Read/write/notify — write `1` to start scanning, write `0` to reset; notifies on state change
    - **Scan Select** (`faa1`): Read chunk count (u8), write chunk index to select
-   - **Scan Result** (`faa2`): Read — returns the selected 100-byte JSON chunk
+   - **Scan Result** (`faa2`): Read — returns the selected JSON chunk of up to 100 bytes, which ends on a UTF-8 character boundary
 
 3. **Connect Service** (`d69a37ee-1d8a-4329-bd24-25db4af3c864`)
-   - **Connect SSID** (`faa4`): Read/write — write SSID as UTF-8 (accumulated across writes)
+   - **Connect SSID** (`faa4`): Read/write — write SSID as UTF-8; each write replaces the SSID
    - **Connect PSK** (`faa5`): Write-only 32-byte raw PSK
    - **Connect State** (`faa3`): Read/write/notify — write `1` to connect, write `0` to disconnect; notifies on state change
 
 4. **Network Management Service** (`d69a37ee-1d8a-4329-bd24-25db4af3c866`)
    - **Net List Status** (`faa7`): Read/write/notify — write `1` to refresh saved-network list, write `0` to reset; notifies on state change (0=idle, 1=loading, 2=finished, 3=error)
    - **Net List Select** (`faa8`): Read chunk count (u8), write chunk index to select
-   - **Net List Result** (`faa9`): Read — returns the selected 100-byte JSON chunk (array of `{"ssid":"...","flags":"..."}`)
+   - **Net List Result** (`faa9`): Read — returns the selected JSON chunk of up to 100 bytes, which ends on a UTF-8 character boundary (array of `{"ssid":"...","flags":"..."}`)
    - **Net Forget** (`faaa`): Write-only UTF-8 SSID — removes that network from `wpa_supplicant.conf` (idempotent)
 
 ### Authorization Flow
