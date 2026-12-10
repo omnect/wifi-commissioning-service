@@ -157,7 +157,7 @@ The service handles shutdown signals gracefully:
 
 ## SSIDs
 
-Both transports take and return the SSID as UTF-8 text, e.g. `Café`. A client derives the PSK from the bytes of this text. An SSID whose bytes are not valid UTF-8 is returned as wpa_supplicant prints it, with `\xNN` escapes. Forget accepts this text; connect cannot reach such a network. Forget removes every saved entry that shows the given text.
+Both transports take and return the SSID as UTF-8 text, e.g. `Café`. A client derives the PSK from the bytes of this text. An SSID whose bytes are not valid UTF-8 or contain control characters is returned as wpa_supplicant prints it, with `\xNN`, `\t` or `\e` escapes. Forget accepts this text; connect cannot reach such a network. Forget removes every saved entry that shows the given text.
 
 ## BLE GATT Protocol
 

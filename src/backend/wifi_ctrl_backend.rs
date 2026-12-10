@@ -256,9 +256,14 @@ impl WifiCtrlBackend {
     }
 
     /// The SSID as the API shows it: decoded, or as wpa_supplicant printed it
-    /// if the decoded bytes are not valid UTF-8 and so cannot be a JSON string.
+    /// if the decoded bytes are not valid UTF-8 and so cannot be a JSON string,
+    /// or contain control characters, which any AP in range could send to a
+    /// client that prints the SSID.
     fn api_ssid(escaped: &str, decoded: &[u8]) -> String {
-        std::str::from_utf8(decoded).map_or_else(|_| escaped.to_string(), str::to_string)
+        match std::str::from_utf8(decoded) {
+            Ok(text) if !text.chars().any(char::is_control) => text.to_string(),
+            _ => escaped.to_string(),
+        }
     }
 
     /// Convert raw wpa_supplicant scan results into `WifiNetwork` entries,
@@ -384,6 +389,15 @@ impl WifiCtrlBackend {
         })?;
 
         Ok(())
+    }
+
+    /// Ids of all saved entries that the API shows with this SSID text.
+    fn ids_with_api_ssid(saved: &[SavedEntry], ssid: &str) -> Vec<u32> {
+        saved
+            .iter()
+            .filter(|e| e.network.ssid == ssid)
+            .map(|e| e.id)
+            .collect()
     }
 
     fn set_ssid_command(network_id: usize, ssid: &str) -> String {
@@ -602,13 +616,7 @@ impl WifiBackend for WifiCtrlBackend {
 
     #[instrument(skip_all, fields(interface = %self.interface, ssid))]
     async fn remove_network(&self, ssid: &str) -> WifiResult<()> {
-        let ids: Vec<u32> = self
-            .list_saved()
-            .await?
-            .into_iter()
-            .filter(|e| e.network.ssid == ssid)
-            .map(|e| e.id)
-            .collect();
+        let ids = Self::ids_with_api_ssid(&self.list_saved().await?, ssid);
 
         if ids.is_empty() {
             debug!(
@@ -819,7 +827,7 @@ mod tests {
         )];
         let networks = WifiCtrlBackend::parse_scan_results(&results);
         assert_eq!(networks.len(), 1);
-        assert_eq!(networks[0].ssid, "Net\0work");
+        assert_eq!(networks[0].ssid, "Net\\x00work");
     }
 
     #[test]
@@ -895,6 +903,40 @@ mod tests {
     #[test]
     fn test_api_ssid_keeps_invalid_utf8_escaped() {
         assert_eq!(api_ssid("ab\\xff"), "ab\\xff");
+    }
+
+    #[test]
+    fn test_api_ssid_keeps_control_characters_escaped() {
+        for escaped in [
+            "Evil\\tNet\\e[2J",
+            "a\\nb",
+            "a\\x00b",
+            "a\\x7fb",
+            "a\\xc2\\x85b",
+        ] {
+            assert_eq!(api_ssid(escaped), escaped);
+        }
+    }
+
+    #[test]
+    fn test_ids_with_api_ssid_matches_decoded_text() {
+        let saved = WifiCtrlBackend::parse_list_networks(
+            "network id / ssid / bssid / flags\n0\tCaf\\xc3\\xa9\tany\t\n1\tOffice\tany\t",
+        );
+        assert_eq!(WifiCtrlBackend::ids_with_api_ssid(&saved, "Café"), [0]);
+        assert!(WifiCtrlBackend::ids_with_api_ssid(&saved, "Caf\\xc3\\xa9").is_empty());
+    }
+
+    #[test]
+    fn test_ids_with_api_ssid_matches_all_entries_with_same_text() {
+        // Latin-1 "Büro" and an SSID that contains the text \xfc
+        let saved = WifiCtrlBackend::parse_list_networks(
+            "network id / ssid / bssid / flags\n0\tB\\xfcro\tany\t\n1\tB\\\\xfcro\tany\t[CURRENT]",
+        );
+        assert_eq!(
+            WifiCtrlBackend::ids_with_api_ssid(&saved, "B\\xfcro"),
+            [0, 1]
+        );
     }
 
     #[test]
