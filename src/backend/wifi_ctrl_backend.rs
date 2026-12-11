@@ -322,14 +322,25 @@ impl WifiCtrlBackend {
 
     /// Sends a command that wpa_supplicant answers with `OK` or `FAIL`.
     async fn send_expect_ok(&self, cmd: String) -> WifiResult<()> {
+        let label = cmd.clone();
+        self.send_expect_ok_as(cmd, &label).await
+    }
+
+    /// Like `send_expect_ok`, but an error names the command as `label`, so
+    /// that a secret in `cmd` stays out of logs and the connect state.
+    async fn send_expect_ok_as(&self, cmd: String, label: &str) -> WifiResult<()> {
         let reply = self
             .client
-            .send_custom(cmd.clone())
+            .send_custom(cmd)
             .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("{cmd} failed: {e}")))?;
+            .map_err(|e| WifiError::WpaSupplicantError(format!("{label} failed: {e}")))?;
+        Self::check_ok(label, &reply)
+    }
+
+    fn check_ok(label: &str, reply: &str) -> WifiResult<()> {
         if reply != "OK" {
             return Err(WifiError::WpaSupplicantError(format!(
-                "{cmd} failed: {reply}"
+                "{label} failed: {reply}"
             )));
         }
         Ok(())
@@ -378,17 +389,17 @@ impl WifiCtrlBackend {
         // Set raw PSK (unquoted hex — wifi-ctrl's set_network_psk quotes the
         // value, making wpa_supplicant treat it as a passphrase and re-derive)
         let psk_hex = hex::encode(psk);
-        self.client
-            .send_custom(format!("SET_NETWORK {network_id} psk {psk_hex}"))
+        self.send_expect_ok_as(
+            format!("SET_NETWORK {network_id} psk {psk_hex}"),
+            &format!("SET_NETWORK {network_id} psk"),
+        )
+        .await?;
+
+        // Enables the network and disables all others. Returns at once:
+        // wait_for_connected waits for the result, where a newer connect
+        // attempt can stop this one.
+        self.send_expect_ok(format!("SELECT_NETWORK {network_id}"))
             .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("Failed to set PSK: {}", e)))?;
-
-        // Select network (enables it and disables all others)
-        self.client.select_network(network_id).await.map_err(|e| {
-            WifiError::WpaSupplicantError(format!("Failed to select network: {}", e))
-        })?;
-
-        Ok(())
     }
 
     /// Ids of all saved entries that the API shows with this SSID text.
@@ -945,6 +956,19 @@ mod tests {
             WifiCtrlBackend::set_ssid_command(3, "Café"),
             "SET_NETWORK 3 ssid 436166c3a9"
         );
+    }
+
+    #[test]
+    fn test_check_ok_accepts_ok() {
+        assert!(WifiCtrlBackend::check_ok("SELECT_NETWORK 3", "OK").is_ok());
+    }
+
+    #[test]
+    fn test_check_ok_rejects_fail() {
+        let err = WifiCtrlBackend::check_ok("SET_NETWORK 3 psk", "FAIL")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "wpa_supplicant error: SET_NETWORK 3 psk failed: FAIL");
     }
 
     #[test]
