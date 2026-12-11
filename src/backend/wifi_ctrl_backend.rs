@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::process::Command;
 use tokio::sync::{Mutex, broadcast};
 use tracing::{Instrument, debug, info_span, instrument, warn};
-use wifi_ctrl::error::ClientError;
 use wifi_ctrl::sta::{Broadcast, BroadcastReceiver, RequestClient, WifiSetup};
 
 use crate::{
@@ -118,12 +117,13 @@ impl WifiCtrlBackend {
         interface: String,
     ) -> WifiResult<(Self, tokio::task::JoinHandle<WifiResult<()>>)> {
         let path = format!("/var/run/wpa_supplicant/{}", interface);
-        let mut setup = WifiSetup::new();
+        let mut setup =
+            WifiSetup::new().map_err(|e| WifiError::WpaSupplicantError(e.to_string()))?;
         setup.set_socket_path(path);
 
         let client = setup.get_request_client();
         let broadcast_receiver = setup.get_broadcast_receiver();
-        let mut station = setup.complete();
+        let station = setup.complete();
 
         // Spawn the station runtime — caller must await / select on the handle
         let span = info_span!("wpa_station_runtime");
@@ -404,20 +404,10 @@ impl WifiCtrlBackend {
             .await
             .map_err(|e| WifiError::WpaSupplicantError(format!("Failed to set PSK: {}", e)))?;
 
-        // Select network (enables it and disables all others).
-        // wait_for_connected decides about the connect result, so only a
-        // rejected SELECT_NETWORK fails here. Ignored: a timeout (of the reply
-        // or of the wait for a connect event) and a failed parse of the STATUS
-        // that select_network reads afterwards, e.g. for a connected SSID that
-        // is not valid UTF-8.
-        match self.client.select_network(network_id).await {
-            Ok(_) | Err(ClientError::Timeout | ClientError::ParsingResponse { .. }) => {}
-            Err(e) => {
-                return Err(WifiError::WpaSupplicantError(format!(
-                    "Failed to select network: {e}"
-                )));
-            }
-        }
+        // Select network (enables it and disables all others)
+        self.client.select_network(network_id).await.map_err(|e| {
+            WifiError::WpaSupplicantError(format!("Failed to select network: {}", e))
+        })?;
 
         Ok(())
     }
@@ -439,31 +429,21 @@ impl WifiCtrlBackend {
     ///
     /// `STATUS` shows `id=` from association on, before the handshake has
     /// checked the PSK.
-    /// The value of `key` in `STATUS` output (`key=value` lines). The value
-    /// is the rest of the line, so an SSID keeps its spaces and `=` signs.
-    ///
-    /// wifi-ctrl's get_status fails on an SSID that is not valid UTF-8, so
-    /// STATUS is read and parsed here.
-    fn status_value<'a>(status: &'a str, key: &str) -> Option<&'a str> {
-        status.lines().find_map(|line| match line.split_once('=') {
-            Some((k, value)) if k == key => Some(value),
-            _ => None,
-        })
-    }
-
-    /// The SSID in `STATUS` output, as the API shows it.
-    fn status_ssid(status: &str) -> Option<String> {
-        let escaped = Self::status_value(status, "ssid")?;
-        Some(Self::api_ssid(escaped, &Self::decode_wpa_ssid(escaped)))
-    }
-
     fn completed_network_id(status: &str) -> Option<usize> {
-        if Self::status_value(status, "wpa_state") != Some("COMPLETED") {
-            return None;
+        let mut id = None;
+        let mut completed = false;
+        for line in status.lines() {
+            match line.split_once('=') {
+                Some(("id", value)) => id = value.parse().ok(),
+                Some(("wpa_state", value)) => completed = value == "COMPLETED",
+                _ => {}
+            }
         }
-        Self::status_value(status, "id")?.parse().ok()
+        id.filter(|_| completed)
     }
 
+    // wifi-ctrl's get_status fails to parse a STATUS whose SSID has \xNN
+    // escapes, so STATUS is read here.
     async fn is_connected_to(&self, network_id: usize) -> bool {
         match self.client.send_custom("STATUS".to_string()).await {
             Ok(status) => Self::completed_network_id(&status) == Some(network_id),
@@ -566,9 +546,9 @@ impl WifiCtrlBackend {
 impl WifiBackend for WifiCtrlBackend {
     #[instrument(skip_all, fields(interface = %self.interface))]
     async fn scan(&self) -> WifiResult<Vec<WifiNetwork>> {
-        // get_scan only starts the scan and waits for it: wifi-ctrl drops
-        // results whose SSID is not valid UTF-8, so the results are read and
-        // parsed here.
+        // get_scan only starts the scan and waits for it: wifi-ctrl splits
+        // its SCAN_RESULTS lines on whitespace, which changes SSIDs with
+        // spaces, so the results are read and parsed here.
         self.client
             .get_scan()
             .await
@@ -685,14 +665,17 @@ impl WifiBackend for WifiCtrlBackend {
 
     #[instrument(skip_all, fields(interface = %self.interface))]
     async fn status(&self) -> WifiResult<ConnectionStatus> {
-        let output = self
-            .client
-            .send_custom("STATUS".to_string())
-            .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("Failed to get status: {}", e)))?;
-        let value = |key: &str| Self::status_value(&output, key);
+        let status =
+            self.client.get_status().await.map_err(|e| {
+                WifiError::WpaSupplicantError(format!("Failed to get status: {}", e))
+            })?;
 
-        let state = match value("wpa_state").unwrap_or("UNKNOWN") {
+        let wpa_state = status
+            .get("wpa_state")
+            .map(|s| s.as_str())
+            .unwrap_or("UNKNOWN");
+
+        let state = match wpa_state {
             "COMPLETED" => ConnectionState::Connected,
             "ASSOCIATING" | "AUTHENTICATING" | "4WAY_HANDSHAKE" | "GROUP_HANDSHAKE" => {
                 ConnectionState::Connecting
@@ -701,14 +684,16 @@ impl WifiBackend for WifiCtrlBackend {
             _ => ConnectionState::Idle,
         };
 
-        let ssid = Self::status_ssid(&output);
+        let ssid = status.get("ssid").cloned();
 
         // If connected and no IP from status, try get_ip_address
-        let ip_address = value("ip_address").map(str::to_string);
-        let ip_address = if state == ConnectionState::Connected && ip_address.is_none() {
-            self.get_ip_address().await
+        let ip_address = if state == ConnectionState::Connected {
+            status
+                .get("ip_address")
+                .cloned()
+                .or(self.get_ip_address().await)
         } else {
-            ip_address
+            status.get("ip_address").cloned()
         };
 
         Ok(ConnectionStatus {
@@ -1153,32 +1138,6 @@ mod tests {
         assert_eq!(WifiCtrlBackend::parse_priority("5\n"), Some(5));
         assert_eq!(WifiCtrlBackend::parse_priority("-3"), Some(-3));
         assert_eq!(WifiCtrlBackend::parse_priority("FAIL"), None);
-    }
-
-    #[test]
-    fn test_status_value_keeps_spaces_and_equals_in_ssid() {
-        let status = "bssid=aa:bb:cc:dd:ee:ff\nssid= a=b  \nid=4\nwpa_state=COMPLETED";
-        assert_eq!(
-            WifiCtrlBackend::status_value(status, "ssid"),
-            Some(" a=b  ")
-        );
-        assert_eq!(WifiCtrlBackend::status_value(status, "id"), Some("4"));
-        assert_eq!(WifiCtrlBackend::status_value(status, "ip_address"), None);
-    }
-
-    #[test]
-    fn test_status_ssid_decodes() {
-        let status = "ssid=Caf\\xc3\\xa9 2\nwpa_state=COMPLETED";
-        assert_eq!(
-            WifiCtrlBackend::status_ssid(status).as_deref(),
-            Some("Café 2")
-        );
-        let status = "ssid=Net\\xff\nwpa_state=COMPLETED";
-        assert_eq!(
-            WifiCtrlBackend::status_ssid(status).as_deref(),
-            Some("Net\\xff")
-        );
-        assert_eq!(WifiCtrlBackend::status_ssid("wpa_state=INACTIVE"), None);
     }
 
     #[test]
