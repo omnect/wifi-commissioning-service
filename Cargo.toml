@@ -34,7 +34,7 @@ tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std", "registry"] }
 trait-variant = { version = "0.1", default-features = false }
 uuid = { version = "1.23", default-features = false, features = ["v4", "serde"] }
-wifi-ctrl = { version = "0.2", default-features = false }
+wifi-ctrl = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 pretty_assertions = { version = "1.4", default-features = false, features = ["std"] }
