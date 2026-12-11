@@ -14,6 +14,8 @@ use crate::{
     },
 };
 
+/// Start of the first line of a `SCAN_RESULTS` reply; a `FAIL` reply has none.
+const SCAN_RESULTS_HEADER: &str = "bssid / frequency";
 const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const BROADCAST_RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const IP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
@@ -266,27 +268,55 @@ impl WifiCtrlBackend {
         }
     }
 
-    /// Convert raw wpa_supplicant scan results into `WifiNetwork` entries,
-    /// filtering out hidden networks (empty or all-zero SSIDs).
-    fn parse_scan_results(results: &[wifi_ctrl::sta::ScanResult]) -> Vec<WifiNetwork> {
-        let mut networks = Vec::new();
-        for res in results {
-            // Hidden networks broadcast a null-padded SSID. They cannot be
-            // commissioned by name, so exclude them from results.
-            // wpa_supplicant encodes non-printable bytes as \xNN literals, so
-            // we decode first before checking for all-zero bytes.
-            let decoded = Self::decode_wpa_ssid(&res.name);
-            if decoded.is_empty() || decoded.iter().all(|&b| b == 0) {
-                continue;
-            }
-            networks.push(WifiNetwork {
-                ssid: Self::api_ssid(&res.name, &decoded),
-                mac: res.mac.clone(),
-                ch: Self::frequency_to_channel(&res.frequency),
-                rssi: res.signal as i16,
-            });
+    /// Parse `SCAN_RESULTS` wpa_supplicant output into `WifiNetwork` entries,
+    /// sorted by signal (weakest first), without hidden networks (empty or
+    /// all-zero SSIDs).
+    ///
+    /// Output format (tab-separated, header on first line):
+    ///   bssid / frequency / signal level / flags / ssid
+    ///   08:b6:57:e5:ec:00\t2412\t-58\t[WPA2-PSK-CCMP][ESS]\tMySSID
+    ///
+    /// The SSID is the rest of the line after the fourth tab, so its spaces
+    /// stay as they are.
+    fn parse_scan_results(output: &str) -> WifiResult<Vec<WifiNetwork>> {
+        let mut lines = output.lines();
+        if !lines
+            .next()
+            .is_some_and(|header| header.starts_with(SCAN_RESULTS_HEADER))
+        {
+            return Err(WifiError::WpaSupplicantError(format!(
+                "Unexpected SCAN_RESULTS reply: {output:?}"
+            )));
         }
-        networks
+        let mut networks: Vec<WifiNetwork> = lines
+            .filter_map(|line| {
+                let mut parts = line.splitn(5, '\t');
+                let (Some(mac), Some(frequency), Some(Ok(signal)), Some(_flags), Some(escaped)) = (
+                    parts.next(),
+                    parts.next(),
+                    parts.next().map(str::parse::<i16>),
+                    parts.next(),
+                    parts.next(),
+                ) else {
+                    warn!("Skipping invalid scan result line: {line:?}");
+                    return None;
+                };
+                // Hidden networks broadcast a null-padded SSID. They cannot be
+                // commissioned by name, so exclude them from results.
+                let decoded = Self::decode_wpa_ssid(escaped);
+                if decoded.is_empty() || decoded.iter().all(|&b| b == 0) {
+                    return None;
+                }
+                Some(WifiNetwork {
+                    ssid: Self::api_ssid(escaped, &decoded),
+                    mac: mac.to_string(),
+                    ch: Self::frequency_to_channel(frequency),
+                    rssi: signal,
+                })
+            })
+            .collect();
+        networks.sort_by_key(|n| n.rssi);
+        Ok(networks)
     }
 
     async fn list_saved(&self) -> WifiResult<Vec<SavedEntry>> {
@@ -525,13 +555,20 @@ impl WifiCtrlBackend {
 impl WifiBackend for WifiCtrlBackend {
     #[instrument(skip_all, fields(interface = %self.interface))]
     async fn scan(&self) -> WifiResult<Vec<WifiNetwork>> {
-        let results = self
-            .client
+        // get_scan only starts the scan and waits for it: wifi-ctrl splits
+        // its SCAN_RESULTS lines on whitespace, which changes SSIDs with
+        // spaces, so the results are read and parsed here.
+        self.client
             .get_scan()
             .await
             .map_err(|e| WifiError::WpaSupplicantError(format!("Scan failed: {}", e)))?;
+        let output = self
+            .client
+            .send_custom("SCAN_RESULTS".to_string())
+            .await
+            .map_err(|e| WifiError::WpaSupplicantError(format!("SCAN_RESULTS failed: {}", e)))?;
 
-        let networks = Self::parse_scan_results(&results);
+        let networks = Self::parse_scan_results(&output)?;
         debug!("Scan complete, found {} networks", networks.len());
         Ok(networks)
     }
@@ -767,25 +804,23 @@ mod tests {
         );
     }
 
-    fn make_scan_result(
-        name: &str,
-        mac: &str,
-        freq: &str,
-        signal: isize,
-    ) -> wifi_ctrl::sta::ScanResult {
-        wifi_ctrl::sta::ScanResult {
-            name: name.to_string(),
-            mac: mac.to_string(),
-            frequency: freq.to_string(),
-            signal,
-            flags: String::new(),
+    fn scan_line(name: &str, mac: &str, freq: &str, signal: i16) -> String {
+        format!("{mac}\t{freq}\t{signal}\t[WPA2-PSK-CCMP][ESS]\t{name}")
+    }
+
+    fn scan_output(lines: &[String]) -> String {
+        let mut output = "bssid / frequency / signal level / flags / ssid\n".to_string();
+        for line in lines {
+            output.push_str(line);
+            output.push('\n');
         }
+        output
     }
 
     #[test]
     fn test_parse_scan_results_normal() {
-        let results = vec![make_scan_result("H5N1", "08:b6:57:e5:ec:00", "2412", -58)];
-        let networks = WifiCtrlBackend::parse_scan_results(&results);
+        let results = vec![scan_line("H5N1", "08:b6:57:e5:ec:00", "2412", -58)];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
         assert_eq!(networks.len(), 1);
         assert_eq!(networks[0].ssid, "H5N1");
         assert_eq!(networks[0].mac, "08:b6:57:e5:ec:00");
@@ -795,8 +830,8 @@ mod tests {
 
     #[test]
     fn test_parse_scan_results_filters_empty_ssid() {
-        let results = vec![make_scan_result("", "aa:bb:cc:dd:ee:ff", "2437", -70)];
-        let networks = WifiCtrlBackend::parse_scan_results(&results);
+        let results = vec![scan_line("", "aa:bb:cc:dd:ee:ff", "2437", -70)];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
         assert!(networks.is_empty());
     }
 
@@ -804,41 +839,31 @@ mod tests {
     fn test_parse_scan_results_filters_null_byte_ssid() {
         // wpa_supplicant encodes a hidden SSID of 21 null bytes as literal \x00 sequences
         let hidden = "\\x00".repeat(21);
-        let results = vec![make_scan_result(&hidden, "de:91:bf:ce:ca:23", "2462", -76)];
-        let networks = WifiCtrlBackend::parse_scan_results(&results);
+        let results = vec![scan_line(&hidden, "de:91:bf:ce:ca:23", "2462", -76)];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
         assert!(networks.is_empty());
     }
 
     #[test]
     fn test_parse_scan_results_filters_single_null_byte_ssid() {
-        let results = vec![make_scan_result("\\x00", "aa:bb:cc:dd:ee:ff", "2437", -70)];
-        let networks = WifiCtrlBackend::parse_scan_results(&results);
+        let results = vec![scan_line("\\x00", "aa:bb:cc:dd:ee:ff", "2437", -70)];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
         assert!(networks.is_empty());
     }
 
     #[test]
     fn test_parse_scan_results_keeps_ssid_with_embedded_null() {
         // An SSID like "Net\x00work" has non-null bytes — it is not hidden
-        let results = vec![make_scan_result(
-            "Net\\x00work",
-            "aa:bb:cc:dd:ee:ff",
-            "2437",
-            -70,
-        )];
-        let networks = WifiCtrlBackend::parse_scan_results(&results);
+        let results = vec![scan_line("Net\\x00work", "aa:bb:cc:dd:ee:ff", "2437", -70)];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
         assert_eq!(networks.len(), 1);
         assert_eq!(networks[0].ssid, "Net\\x00work");
     }
 
     #[test]
     fn test_parse_scan_results_decodes_ssid() {
-        let results = vec![make_scan_result(
-            "Caf\\xc3\\xa9",
-            "aa:bb:cc:dd:ee:ff",
-            "2437",
-            -70,
-        )];
-        let networks = WifiCtrlBackend::parse_scan_results(&results);
+        let results = vec![scan_line("Caf\\xc3\\xa9", "aa:bb:cc:dd:ee:ff", "2437", -70)];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
         assert_eq!(networks[0].ssid, "Café");
     }
 
@@ -846,16 +871,73 @@ mod tests {
     fn test_parse_scan_results_mixed_hidden_and_visible() {
         let hidden = "\\x00".repeat(21);
         let results = vec![
-            make_scan_result("Visible", "aa:bb:cc:dd:ee:ff", "2412", -60),
-            make_scan_result(&hidden, "de:91:bf:ce:ca:23", "2462", -76),
-            make_scan_result("", "11:22:33:44:55:66", "2437", -80),
-            make_scan_result("AlsoVisible", "77:88:99:aa:bb:cc", "5180", -55),
+            scan_line("Visible", "aa:bb:cc:dd:ee:ff", "2412", -60),
+            scan_line(&hidden, "de:91:bf:ce:ca:23", "2462", -76),
+            scan_line("", "11:22:33:44:55:66", "2437", -80),
+            scan_line("AlsoVisible", "77:88:99:aa:bb:cc", "5180", -55),
         ];
-        let networks = WifiCtrlBackend::parse_scan_results(&results);
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
         assert_eq!(networks.len(), 2);
         assert_eq!(networks[0].ssid, "Visible");
         assert_eq!(networks[1].ssid, "AlsoVisible");
         assert_eq!(networks[1].ch, 36);
+    }
+
+    #[test]
+    fn test_parse_scan_results_rejects_reply_without_header() {
+        assert!(WifiCtrlBackend::parse_scan_results("FAIL").is_err());
+        assert!(WifiCtrlBackend::parse_scan_results("").is_err());
+        assert!(
+            WifiCtrlBackend::parse_scan_results(&scan_output(&[]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_parse_scan_results_keeps_spaces_in_ssid() {
+        let results = vec![
+            scan_line(" lead", "aa:bb:cc:dd:ee:01", "2412", -60),
+            scan_line("two  spaces", "aa:bb:cc:dd:ee:02", "2412", -61),
+            scan_line("trail ", "aa:bb:cc:dd:ee:03", "2412", -62),
+            scan_line("   ", "aa:bb:cc:dd:ee:04", "2412", -63),
+        ];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
+        let ssids: Vec<&str> = networks.iter().map(|n| n.ssid.as_str()).collect();
+        assert_eq!(ssids, ["   ", "trail ", "two  spaces", " lead"]);
+    }
+
+    #[test]
+    fn test_parse_scan_results_decodes_escaped_tab_and_backslash() {
+        let results = vec![scan_line("a\\tb\\\\x41", "aa:bb:cc:dd:ee:ff", "2412", -60)];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
+        // The tab is a control character, so the API shows the escaped form.
+        assert_eq!(networks[0].ssid, "a\\tb\\\\x41");
+
+        let results = vec![scan_line("b\\\\x41", "aa:bb:cc:dd:ee:ff", "2412", -60)];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
+        assert_eq!(networks[0].ssid, "b\\x41");
+    }
+
+    #[test]
+    fn test_parse_scan_results_keeps_non_utf8_ssid_escaped() {
+        let results = vec![scan_line("Net\\xff", "aa:bb:cc:dd:ee:ff", "2412", -60)];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
+        assert_eq!(networks.len(), 1);
+        assert_eq!(networks[0].ssid, "Net\\xff");
+    }
+
+    #[test]
+    fn test_parse_scan_results_sorts_by_signal_and_skips_bad_lines() {
+        let results = vec![
+            scan_line("Strong", "aa:bb:cc:dd:ee:01", "2412", -40),
+            "aa:bb:cc:dd:ee:02\t2412\tnot-a-number\t[ESS]\tBadSignal".to_string(),
+            "aa:bb:cc:dd:ee:03\t2412\t-50\t[ESS]".to_string(),
+            scan_line("Weak", "aa:bb:cc:dd:ee:04", "2412", -80),
+        ];
+        let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
+        let ssids: Vec<&str> = networks.iter().map(|n| n.ssid.as_str()).collect();
+        assert_eq!(ssids, ["Weak", "Strong"]);
     }
 
     #[test]
