@@ -322,14 +322,25 @@ impl WifiCtrlBackend {
 
     /// Sends a command that wpa_supplicant answers with `OK` or `FAIL`.
     async fn send_expect_ok(&self, cmd: String) -> WifiResult<()> {
+        let label = cmd.clone();
+        self.send_expect_ok_as(cmd, &label).await
+    }
+
+    /// An error names the command as `label`, so that a secret in `cmd` stays
+    /// out of the error text.
+    async fn send_expect_ok_as(&self, cmd: String, label: &str) -> WifiResult<()> {
         let reply = self
             .client
-            .send_custom(cmd.clone())
+            .send_custom(cmd)
             .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("{cmd} failed: {e}")))?;
+            .map_err(|e| WifiError::WpaSupplicantError(format!("{label} failed: {e}")))?;
+        Self::check_ok(label, &reply)
+    }
+
+    fn check_ok(label: &str, reply: &str) -> WifiResult<()> {
         if reply != "OK" {
             return Err(WifiError::WpaSupplicantError(format!(
-                "{cmd} failed: {reply}"
+                "{label} failed: {reply}"
             )));
         }
         Ok(())
@@ -375,20 +386,14 @@ impl WifiCtrlBackend {
         self.send_expect_ok(Self::set_ssid_command(network_id, ssid))
             .await?;
 
-        // Set raw PSK (unquoted hex — wifi-ctrl's set_network_psk quotes the
-        // value, making wpa_supplicant treat it as a passphrase and re-derive)
-        let psk_hex = hex::encode(psk);
-        self.client
-            .send_custom(format!("SET_NETWORK {network_id} psk {psk_hex}"))
+        let (cmd, label) = Self::set_psk_command(network_id, psk);
+        self.send_expect_ok_as(cmd, &label).await?;
+
+        // Enables the network and disables all others. Returns at once:
+        // wait_for_connected waits for the result, where a newer connect
+        // attempt can stop this one.
+        self.send_expect_ok(format!("SELECT_NETWORK {network_id}"))
             .await
-            .map_err(|e| WifiError::WpaSupplicantError(format!("Failed to set PSK: {}", e)))?;
-
-        // Select network (enables it and disables all others)
-        self.client.select_network(network_id).await.map_err(|e| {
-            WifiError::WpaSupplicantError(format!("Failed to select network: {}", e))
-        })?;
-
-        Ok(())
     }
 
     /// Ids of all saved entries that the API shows with this SSID text.
@@ -402,6 +407,14 @@ impl WifiCtrlBackend {
 
     fn set_ssid_command(network_id: usize, ssid: &str) -> String {
         format!("SET_NETWORK {network_id} ssid {}", hex::encode(ssid))
+    }
+
+    /// The command that sets the raw PSK as unquoted hex, and a label for
+    /// error texts without the key. wifi-ctrl's `set_network_psk` quotes the
+    /// value, and wpa_supplicant reads a quoted psk as a passphrase.
+    fn set_psk_command(network_id: usize, psk: &[u8; 32]) -> (String, String) {
+        let label = format!("SET_NETWORK {network_id} psk");
+        (format!("{label} {}", hex::encode(psk)), label)
     }
 
     /// Id of the network in `STATUS` output, if the connection is complete.
@@ -555,14 +568,16 @@ impl WifiBackend for WifiCtrlBackend {
         // Start listening to events BEFORE connecting to avoid race condition
         let mut receiver = self.broadcast_receiver.resubscribe();
 
-        let attempt = self.start_attempt(ssid, psk).await?;
+        let attempt = self.start_attempt(ssid, psk).await.inspect_err(|e| {
+            warn!("Connect failed: {e}");
+        })?;
 
         debug!("Waiting for connection event...");
         if let Err(e) = self
             .wait_for_connected(&mut receiver, attempt.new_id, attempt_number)
             .await
         {
-            debug!("Connect failed, restoring previous networks");
+            warn!("Connect failed, restoring previous networks: {e}");
             self.send_all_best_effort(&attempt.rollback_commands())
                 .await;
             return Err(e);
@@ -945,6 +960,30 @@ mod tests {
             WifiCtrlBackend::set_ssid_command(3, "Café"),
             "SET_NETWORK 3 ssid 436166c3a9"
         );
+    }
+
+    #[test]
+    fn test_set_psk_command_label_has_no_key() {
+        let psk: [u8; 32] = std::array::from_fn(|i| 0xa0 + i as u8);
+        let (cmd, label) = WifiCtrlBackend::set_psk_command(3, &psk);
+        assert_eq!(
+            cmd,
+            "SET_NETWORK 3 psk a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+        );
+        assert_eq!(label, "SET_NETWORK 3 psk");
+    }
+
+    #[test]
+    fn test_check_ok_accepts_ok() {
+        assert!(WifiCtrlBackend::check_ok("SELECT_NETWORK 3", "OK").is_ok());
+    }
+
+    #[test]
+    fn test_check_ok_rejects_fail() {
+        let err = WifiCtrlBackend::check_ok("SET_NETWORK 3 psk", "FAIL")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "wpa_supplicant error: SET_NETWORK 3 psk failed: FAIL");
     }
 
     #[test]
