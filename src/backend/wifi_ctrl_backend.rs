@@ -285,7 +285,8 @@ impl WifiCtrlBackend {
             .is_some_and(|header| header.starts_with(SCAN_RESULTS_HEADER))
         {
             return Err(WifiError::WpaSupplicantError(format!(
-                "Unexpected SCAN_RESULTS reply: {output:?}"
+                "Unexpected SCAN_RESULTS reply: {:?}",
+                output.lines().next().unwrap_or_default()
             )));
         }
         let mut networks: Vec<WifiNetwork> = lines
