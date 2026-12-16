@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tracing::{Instrument, Span, info_span, instrument};
+use tracing::{Instrument, Span, info_span, instrument, warn};
 
 use crate::{
     backend::WifiBackend,
@@ -112,6 +112,7 @@ impl<B: WifiBackend> ScanService<B> {
                         state_machine.write().await.complete_scan(networks);
                     }
                     Err(e) => {
+                        warn!("Scan failed: {e}");
                         state_machine.write().await.fail_scan(e.to_string());
                     }
                 }
