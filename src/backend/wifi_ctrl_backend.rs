@@ -268,6 +268,20 @@ impl WifiCtrlBackend {
         }
     }
 
+    /// Split a `SCAN_RESULTS` line into bssid, frequency, signal level and
+    /// escaped SSID. `None` if the line is invalid.
+    fn split_scan_line(line: &str) -> Option<(&str, &str, i16, &str)> {
+        let mut parts = line.splitn(5, '\t');
+        let mac = parts.next()?;
+        let frequency = parts.next()?;
+        let signal = parts.next()?.parse().ok()?;
+        let _flags = parts.next()?;
+        // send_custom trims the end of the reply. If the last SSID is empty,
+        // this also cuts the tab before it.
+        let escaped = parts.next().unwrap_or_default();
+        Some((mac, frequency, signal, escaped))
+    }
+
     /// Parse `SCAN_RESULTS` wpa_supplicant output into `WifiNetwork` entries,
     /// sorted by signal (weakest first), without hidden networks (empty or
     /// all-zero SSIDs).
@@ -291,14 +305,7 @@ impl WifiCtrlBackend {
         }
         let mut networks: Vec<WifiNetwork> = lines
             .filter_map(|line| {
-                let mut parts = line.splitn(5, '\t');
-                let (Some(mac), Some(frequency), Some(Ok(signal)), Some(_flags), Some(escaped)) = (
-                    parts.next(),
-                    parts.next(),
-                    parts.next().map(str::parse::<i16>),
-                    parts.next(),
-                    parts.next(),
-                ) else {
+                let Some((mac, frequency, signal, escaped)) = Self::split_scan_line(line) else {
                     warn!("Skipping invalid scan result line: {line:?}");
                     return None;
                 };
@@ -929,11 +936,32 @@ mod tests {
     }
 
     #[test]
+    fn test_split_scan_line_accepts_trimmed_empty_ssid() {
+        let line = scan_line("", "aa:bb:cc:dd:ee:ff", "2437", -70);
+        assert_eq!(
+            WifiCtrlBackend::split_scan_line(line.trim_end()),
+            Some(("aa:bb:cc:dd:ee:ff", "2437", -70, ""))
+        );
+    }
+
+    #[test]
+    fn test_parse_scan_results_trimmed_reply_with_hidden_last_line() {
+        let results = vec![
+            scan_line("Visible", "aa:bb:cc:dd:ee:01", "2412", -60),
+            scan_line("", "aa:bb:cc:dd:ee:02", "2437", -70),
+        ];
+        let networks =
+            WifiCtrlBackend::parse_scan_results(scan_output(&results).trim_end()).unwrap();
+        let ssids: Vec<&str> = networks.iter().map(|n| n.ssid.as_str()).collect();
+        assert_eq!(ssids, ["Visible"]);
+    }
+
+    #[test]
     fn test_parse_scan_results_sorts_by_signal_and_skips_bad_lines() {
         let results = vec![
             scan_line("Strong", "aa:bb:cc:dd:ee:01", "2412", -40),
             "aa:bb:cc:dd:ee:02\t2412\tnot-a-number\t[ESS]\tBadSignal".to_string(),
-            "aa:bb:cc:dd:ee:03\t2412\t-50\t[ESS]".to_string(),
+            "aa:bb:cc:dd:ee:03\t2412\t-50".to_string(),
             scan_line("Weak", "aa:bb:cc:dd:ee:04", "2412", -80),
         ];
         let networks = WifiCtrlBackend::parse_scan_results(&scan_output(&results)).unwrap();
