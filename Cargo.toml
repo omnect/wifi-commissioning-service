@@ -6,7 +6,7 @@ homepage = "https://www.omnect.io/home"
 license = "MIT OR Apache-2.0"
 name = "wifi-commissioning-service"
 repository = "https://github.com/omnect/wifi-commissioning-service"
-version = "0.3.1"
+version = "0.3.2"
 
 [[bin]]
 name = "wifi-commissioning-service"
@@ -31,6 +31,7 @@ subtle = { version = "2.6", default-features = false }
 thiserror = { version = "2.0", default-features = false }
 tokio = { version = "1.52", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal", "fs"] }
 tracing = { version = "0.1", default-features = false }
+# Keep the tracing-log feature off: wifi-ctrl logs the PSK at debug level.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std", "registry"] }
 trait-variant = { version = "0.1", default-features = false }
 uuid = { version = "1.23", default-features = false, features = ["v4", "serde"] }
